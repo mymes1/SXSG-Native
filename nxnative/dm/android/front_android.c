@@ -2629,6 +2629,36 @@ static int front_external_media_dir(ANativeActivity *act, char *out, size_t cap)
     return ok;
 }
 
+// The SD card folder the first-run launcher chose for the game files (LauncherActivity: SharedPreferences "sxsg_setup", key "data_root"; absent = the phone's
+// files folder). Read over JNI so every activity of the app (the game, ExecuteProgram 1) finds the same folder without an intent extra.
+static int front_saved_data_root(ANativeActivity *act, char *out, size_t cap) {
+    if (!act || !act->env || !act->clazz || !out || cap == 0) return 0;
+    JNIEnv *env = act->env;
+    int ok = 0;
+    jclass ac = (*env)->GetObjectClass(env, act->clazz);
+    jmethodID mPrefs = ac ? (*env)->GetMethodID(env, ac, "getSharedPreferences", "(Ljava/lang/String;I)Landroid/content/SharedPreferences;") : NULL;
+    jstring name = mPrefs ? (*env)->NewStringUTF(env, "sxsg_setup") : NULL;
+    jobject prefs = name ? (*env)->CallObjectMethod(env, act->clazz, mPrefs, name, 0 /* MODE_PRIVATE */) : NULL;
+    jclass pc = prefs ? (*env)->GetObjectClass(env, prefs) : NULL;
+    jmethodID mGet = pc ? (*env)->GetMethodID(env, pc, "getString", "(Ljava/lang/String;Ljava/lang/String;)Ljava/lang/String;") : NULL;
+    jstring key = mGet ? (*env)->NewStringUTF(env, "data_root") : NULL;
+    jstring val = key ? (*env)->CallObjectMethod(env, prefs, mGet, key, NULL) : NULL;
+    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); val = NULL; }
+    if (val) {
+        const char *utf = (*env)->GetStringUTFChars(env, val, NULL);
+        if (utf && utf[0] && strlen(utf) < cap) { memcpy(out, utf, strlen(utf) + 1); ok = 1; }
+        if (utf) (*env)->ReleaseStringUTFChars(env, val, utf);
+    }
+    if (val) (*env)->DeleteLocalRef(env, val);
+    if (key) (*env)->DeleteLocalRef(env, key);
+    if (pc) (*env)->DeleteLocalRef(env, pc);
+    if (prefs) (*env)->DeleteLocalRef(env, prefs);
+    if (name) (*env)->DeleteLocalRef(env, name);
+    if (ac) (*env)->DeleteLocalRef(env, ac);
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    return ok;
+}
+
 __attribute__((visibility("default"))) void ANativeActivity_onCreate(ANativeActivity *act, void *saved, size_t saved_size) {
     (void)saved; (void)saved_size;
     g_act = act;
@@ -2649,6 +2679,8 @@ __attribute__((visibility("default"))) void ANativeActivity_onCreate(ANativeActi
     if (activity_class) (*env)->DeleteLocalRef(env, activity_class);
     snprintf(g_internal_dir, sizeof g_internal_dir, "%s", act->internalDataPath ? act->internalDataPath : "");
     snprintf(g_root, sizeof g_root, "%s", act->externalDataPath ? act->externalDataPath : act->internalDataPath);
+    char sd_root[512]; int sd_chosen = front_saved_data_root(act, sd_root, sizeof sd_root);
+    if (sd_chosen) snprintf(g_root, sizeof g_root, "%s", sd_root);   // the install location the launcher chose: an SD card's app folder
     if (!front_external_media_dir(act, g_log_dir, sizeof g_log_dir) || access(g_log_dir, W_OK | X_OK) != 0)
         snprintf(g_log_dir, sizeof g_log_dir, "%s", g_root);
     char p[700]; char prev[720];
@@ -2661,6 +2693,7 @@ __attribute__((visibility("default"))) void ANativeActivity_onCreate(ANativeActi
         if (!freopen(p, "w", stderr)) __android_log_print(ANDROID_LOG_ERROR, "dmhost", "cannot write %s", p);
     }
     setvbuf(stderr, NULL, _IOLBF, 0);
+    if (sd_chosen && access(g_root, F_OK) != 0) LOG("[RED] the game files are on an SD card (%s) that is not inserted: insert the card, or choose phone storage in the setup screen", g_root);
     setenv("DM_ROOT", g_root, 1);
     snprintf(p, sizeof p, "%s/RomFS", g_root); setenv("DM_ROMFS", p, 0);
     snprintf(p, sizeof p, "%s/save", act->internalDataPath); mkdir(p, 0700); setenv("DM_SAVE", p, 0);

@@ -57,6 +57,7 @@ The game's Nintendo Switch arm64 binaries run natively on Android via a custom H
 1. Download **`SXSG-Native.apk`** from [GitHub Releases](../../releases) and install it on an arm64 Android 10+ device (Adreno with bundled Turnip; Samsung Xclipse & ARM Mali supported experimentally).
 2. Prepare a legally dumped **v0 (`1.00`) Sonic X Shadow Generations** `.nsp` or `.xci` and your `prod.keys` (**15+ GB** free internal storage required after extraction because **both Program NCAs** — Shadow Generations + Sonic Generations — are unpacked on-device; ~20 GB free recommended during first-run unpacking if the `.nsp`/`.xci` is also kept on the device).
 3. Launch **Sonic X Shadow Generations** — on first run, select your `.nsp`/`.xci` and `prod.keys`, then tap **Unpack**.
+   - Optional: tap **Location** first to unpack and store the game files on an **SD card** instead of phone storage (the card must stay inserted to play; it needs the same ~20 GB free).
 4. Once unpacking completes, the game launches automatically (subsequent launches skip setup and boot directly into the game).
 
 ### Logs & Bug Reports

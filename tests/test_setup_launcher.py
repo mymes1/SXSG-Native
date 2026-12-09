@@ -122,5 +122,27 @@ class SetupLauncherTest(unittest.TestCase):
                 self.assertIn('org.nx2a.ProgramActivity', xml)
 
 
+class SetupLauncherInstallLocationTest(unittest.TestCase):
+    """The first-run launcher saves the install location (phone or an SD card folder) in SharedPreferences; the native host reads the same key."""
+
+    JAVA = ROOT / "nxnative/dm/android/java/org/nx2a/LauncherActivity.java"
+    NATIVE = ROOT / "nxnative/dm/android/front_android.c"
+
+    def test_prefs_name_and_key_match_native_reader(self) -> None:
+        java = self.JAVA.read_text(encoding="utf-8")
+        native = self.NATIVE.read_text(encoding="utf-8")
+        self.assertIn('static final String PREFS = "sxsg_setup";', java)
+        self.assertIn('static final String KEY_DATA_ROOT = "data_root";', java)
+        self.assertIn('"sxsg_setup"', native)
+        self.assertIn('"data_root"', native)
+
+    def test_unpack_refuses_unmounted_sd_card(self) -> None:
+        java = self.JAVA.read_text(encoding="utf-8")
+        start = java.index("private void startUnpack()")
+        body = java[start : java.index("running = true;", start)]
+        self.assertIn("storageAvailable()", body)
+        self.assertLess(body.index("storageAvailable()"), body.index("root.mkdirs()"))
+
+
 if __name__ == "__main__":
     unittest.main()

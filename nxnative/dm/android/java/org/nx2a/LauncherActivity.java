@@ -1,7 +1,10 @@
 package org.nx2a;
 
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.DialogInterface;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -9,7 +12,10 @@ import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.ParcelFileDescriptor;
+import android.os.Environment;
 import android.os.StatFs;
+import android.os.storage.StorageManager;
+import android.os.storage.StorageVolume;
 import android.provider.OpenableColumns;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -17,6 +23,7 @@ import android.view.View;
 import android.view.Window;
 import android.view.WindowManager;
 import android.widget.Button;
+import android.widget.Toast;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
@@ -26,13 +33,22 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.util.ArrayList;
+import java.util.List;
 
-/** First-run NSP/XCI + prod.keys setup launcher; forwards straight to GameActivity once unpacked. */
+/**
+ * First-run NSP/XCI + prod.keys setup launcher; forwards straight to GameActivity once unpacked.
+ * The install location is phone storage (default) or an SD card's app folder; the choice is saved in
+ * SharedPreferences ({@link #PREFS}/{@link #KEY_DATA_ROOT}), and the native host reads it to find the game files.
+ */
 public final class LauncherActivity extends Activity {
     private static final int REQ_PICK_NSP = 1001;
     private static final int REQ_PICK_KEYS = 1002;
     private static final String MARKER_UNPACKING = ".sxsg_unpacking";
     private static final long REQUIRED_TOTAL_BYTES = 20_000_000_000L;
+    /** SharedPreferences file and key holding the SD card folder the game files live in; absent = phone storage. Read by front_android.c too. */
+    static final String PREFS = "sxsg_setup";
+    static final String KEY_DATA_ROOT = "data_root";
 
     private Uri nspUri;
     private Uri keysUri;
@@ -46,6 +62,9 @@ public final class LauncherActivity extends Activity {
     private ProgressBar progressBar;
     private TextView progressLabel;
     private TextView errorLabel;
+    private Button storageBtn;
+    private TextView storageLabel;
+    private TextView storageNote;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -61,9 +80,116 @@ public final class LauncherActivity extends Activity {
         buildUi();
     }
 
-    private File dataRoot() {
+    private File phoneRoot() {
         File ext = getExternalFilesDir(null);
         return ext != null ? ext : getFilesDir();
+    }
+
+    /** The SD card folder chosen for the game files, or null for phone storage. */
+    private String savedDataRoot() {
+        SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        String saved = prefs.getString(KEY_DATA_ROOT, null);
+        return (saved == null || saved.isEmpty()) ? null : saved;
+    }
+
+    private File dataRoot() {
+        String saved = savedDataRoot();
+        return saved != null ? new File(saved) : phoneRoot();
+    }
+
+    private static boolean isMounted(File f) {
+        return Environment.MEDIA_MOUNTED.equals(Environment.getExternalStorageState(f));
+    }
+
+    /** Whether the chosen install location can be used right now (an SD card must be inserted). */
+    private boolean storageAvailable() {
+        String saved = savedDataRoot();
+        return saved == null || isMounted(new File(saved));
+    }
+
+    private static final class StorageChoice {
+        final File dir;
+        final String label;
+        StorageChoice(File dir, String label) { this.dir = dir; this.label = label; }
+    }
+
+    /** Phone storage first, then every other mounted app folder (SD cards). */
+    private List<StorageChoice> storageChoices() {
+        List<StorageChoice> out = new ArrayList<>();
+        File phone = phoneRoot();
+        out.add(new StorageChoice(phone, "Phone storage"));
+        File[] dirs = getExternalFilesDirs(null);
+        StorageManager sm = getSystemService(StorageManager.class);
+        if (dirs != null) {
+            for (File d : dirs) {
+                if (d == null || d.getAbsolutePath().equals(phone.getAbsolutePath()) || !isMounted(d)) continue;
+                String label = "SD card";
+                try {
+                    StorageVolume v = sm != null ? sm.getStorageVolume(d) : null;
+                    if (v != null && v.getDescription(this) != null) label = v.getDescription(this);
+                } catch (RuntimeException ignored) {
+                }
+                out.add(new StorageChoice(d, "SD card: " + label));
+            }
+        }
+        return out;
+    }
+
+    private void chooseStorage() {
+        if (running) return;
+        final List<StorageChoice> choices = storageChoices();
+        if (choices.size() < 2) {
+            Toast.makeText(this, "No SD card found. Insert one, then open this again.", Toast.LENGTH_LONG).show();
+            return;
+        }
+        String[] items = new String[choices.size()];
+        for (int i = 0; i < items.length; i++) {
+            items[i] = choices.get(i).label + "\n" + choices.get(i).dir.getAbsolutePath();
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Install location")
+                .setItems(items, new DialogInterface.OnClickListener() {
+                    @Override public void onClick(DialogInterface dialog, int which) {
+                        setStorage(choices.get(which).dir);
+                    }
+                })
+                .setNegativeButton("Cancel", null)
+                .show();
+    }
+
+    private void setStorage(File dir) {
+        SharedPreferences.Editor ed = getSharedPreferences(PREFS, MODE_PRIVATE).edit();
+        if (dir == null || dir.getAbsolutePath().equals(phoneRoot().getAbsolutePath())) {
+            ed.remove(KEY_DATA_ROOT);
+        } else {
+            ed.putString(KEY_DATA_ROOT, dir.getAbsolutePath());
+        }
+        ed.apply();
+        errorLabel.setVisibility(View.GONE);
+        refreshStorage();
+        updateButtons();
+    }
+
+    private void refreshStorage() {
+        String saved = savedDataRoot();
+        if (saved == null) {
+            storageLabel.setText("Phone storage");
+            storageNote.setVisibility(View.GONE);
+            return;
+        }
+        String label = "SD card (not inserted)";
+        for (StorageChoice c : storageChoices()) {
+            if (c.dir.getAbsolutePath().equals(saved)) label = c.label;
+        }
+        storageLabel.setText(label + "\n" + saved);
+        storageNote.setVisibility(View.VISIBLE);
+        if (isMounted(new File(saved))) {
+            storageNote.setTextColor(0xFF9AA7BD);
+            storageNote.setText("The game files and saves go to the SD card (about 20 GB free needed). The card must stay inserted to play.");
+        } else {
+            storageNote.setTextColor(0xFFFF7B7B);
+            storageNote.setText("The SD card for the game files is not inserted. Insert it, or choose Phone storage.");
+        }
     }
 
     static boolean isDataReady(File dir) {
@@ -150,6 +276,29 @@ public final class LauncherActivity extends Activity {
         subtitle.setPadding(0, dp(4), 0, dp(14));
         card.addView(subtitle);
 
+        // Row 0: install location (phone storage or an SD card)
+        LinearLayout r0 = new LinearLayout(this);
+        r0.setOrientation(LinearLayout.HORIZONTAL);
+        r0.setGravity(Gravity.CENTER_VERTICAL);
+        r0.setPadding(0, 0, 0, dp(14));
+        storageBtn = makeButton("Location", 0xFF28354A);
+        storageBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { chooseStorage(); }
+        });
+        storageLabel = new TextView(this);
+        storageLabel.setTextColor(0xFFC5D0E0);
+        storageLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        storageLabel.setPadding(dp(14), 0, 0, 0);
+        r0.addView(storageBtn);
+        r0.addView(storageLabel, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        card.addView(r0);
+
+        storageNote = new TextView(this);
+        storageNote.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        storageNote.setPadding(0, 0, 0, dp(14));
+        storageNote.setVisibility(View.GONE);
+        card.addView(storageNote);
+
         // Row 1: Select NSP
         LinearLayout r1 = new LinearLayout(this);
         r1.setOrientation(LinearLayout.HORIZONTAL);
@@ -221,6 +370,8 @@ public final class LauncherActivity extends Activity {
         outer.addView(card);
         scroll.addView(outer);
         setContentView(scroll);
+        refreshStorage();
+        updateButtons();
     }
 
     private void openPicker(int requestCode) {
@@ -275,9 +426,10 @@ public final class LauncherActivity extends Activity {
     }
 
     private void updateButtons() {
-        boolean ready = !running && nspUri != null && keysUri != null;
+        boolean ready = !running && nspUri != null && keysUri != null && storageAvailable();
         pickNspBtn.setEnabled(!running);
         pickKeysBtn.setEnabled(!running);
+        if (storageBtn != null) storageBtn.setEnabled(!running);
         unpackBtn.setEnabled(ready);
         unpackBtn.setAlpha(ready ? 1.0f : 0.45f);
     }
@@ -295,6 +447,10 @@ public final class LauncherActivity extends Activity {
 
     private void startUnpack() {
         if (running || nspUri == null || keysUri == null) return;
+        if (!storageAvailable()) {
+            showError("The SD card for the game files is not inserted. Insert it, or choose Phone storage.");
+            return;
+        }
         final File root = dataRoot();
         root.mkdirs();
 
