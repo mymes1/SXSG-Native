@@ -1,28 +1,40 @@
-# Builds the Android APK of the SXSG first-run launcher on GitHub's runners (Actions -> Android APK -> Run workflow, on any branch).
-# The native host (libdmhost.so) is built with the NDK and the Java launcher with javac + d8, then packed and signed by mkapk.py.
-# The APK carries no game files (patches/sxsg_mods.bin and the shader bundles come from the player's own dump), so it opens the
-# setup screen but cannot unpack or run the game. It is uploaded as the run's artifact "SXSG-Native-setup-test-apk".
+# Builds the Android APK on GitHub's runners (Actions -> Android APK -> Run workflow, on any branch).
+#
+# Without a game link: the setup-launcher TEST APK (the native host and the Java launcher, no game files). It cannot unpack or run the game.
+# With a game link (game_url): the FULL APK. The zip at the link holds the game folder (its NSP or XCI, and optionally its update and DLC),
+# and prod.keys either inside the zip or in the repository secret PROD_KEYS. The job runs porter (python -m porter port) on that folder, which
+# builds the APK with the game's shaders and patches, as the local build does. Only the APK is uploaded, kept for 1 day.
+#
+# Note: the artifact contains copyrighted game material. Anyone who can download artifacts from this repository can download it, so keep the
+# repository private or delete the run's artifact after you use it. Use only a dump of a game you own.
 name: Android APK
 
 on:
   workflow_dispatch:
+    inputs:
+      game_url:
+        description: 'Full APK: a direct https link, or a gofile.io/d/<id> share link, to a .zip holding the game folder. Empty: the setup-launcher test APK.'
+        required: false
+        default: ''
+        type: string
   push:   # a push to a branch that changes the Android build (GitHub runs a workflow from a feature branch on push, not by hand, until it is on main)
     paths:
       - 'nxnative/dm/android/**'
+      - 'porter/**'
       - '.github/workflows/android-apk.yml'
 
 permissions:
   contents: read
 
 concurrency:
-  group: android-apk-${{ github.ref }}
+  group: android-apk-${{ github.ref }}-${{ inputs.game_url != '' }}
   cancel-in-progress: true
 
 jobs:
   apk:
-    name: APK (NDK, arm64)
+    name: APK (${{ inputs.game_url != '' && 'full' || 'setup-launcher test' }})
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 360
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -34,7 +46,9 @@ jobs:
           java-version: '17'
       - run: python -m pip install -r requirements.txt
 
+      # ---------- test APK (no game link) ----------
       - name: Build libdmhost.so and libadrenotools (release)
+        if: inputs.game_url == ''
         run: |
           python3 nxnative/dm/android/build.py \
             --game 01005EA01C0FC000 \
@@ -42,7 +56,8 @@ jobs:
             --out "$RUNNER_TEMP/apk-native" \
             --lib --release --adrenotools --jobs 4
 
-      - name: Package the setup-launcher APK
+      - name: Package the setup-launcher test APK
+        if: inputs.game_url == ''
         run: |
           python3 nxnative/dm/android/tools/build_test_apk.py \
             --libdmhost "$RUNNER_TEMP/apk-native/libdmhost.so" \
@@ -52,7 +67,8 @@ jobs:
             --version-code "$GITHUB_RUN_NUMBER" \
             --out "$RUNNER_TEMP/apk-out/SXSG-Native-setup-test.apk"
 
-      - name: Verify the APK signature and contents
+      - name: Verify the test APK signature and contents
+        if: inputs.game_url == ''
         run: |
           apksigner=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -n 1)
           "$apksigner" verify --verbose --print-certs "$RUNNER_TEMP/apk-out/SXSG-Native-setup-test.apk"
@@ -64,8 +80,78 @@ jobs:
           print(f"{len(names)} entries, all required files present")
           EOF
 
+      # ---------- full APK (game link) ----------
+      - name: Free disk space on the runner (a port needs about twice the game's size)
+        if: inputs.game_url != ''
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          df -h /
+
+      - uses: actions/setup-dotnet@v4
+        if: inputs.game_url != ''
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Download the game zip and find the game folder
+        if: inputs.game_url != ''
+        env:
+          GAME_URL: ${{ inputs.game_url }}
+        run: |
+          echo "::add-mask::$GAME_URL"
+          python3 nxnative/dm/android/tools/fetch_game.py --url "$GAME_URL" --work "$RUNNER_TEMP/game-work"
+          if [ -f "$RUNNER_TEMP/game-work/prod.keys" ]; then
+            echo "prod.keys: from the zip"
+          fi
+
+      - name: Use the prod.keys secret when the zip has none
+        if: inputs.game_url != ''
+        env:
+          PROD_KEYS: ${{ secrets.PROD_KEYS }}
+        run: |
+          if [ ! -f "$RUNNER_TEMP/game-work/prod.keys" ]; then
+            if [ -z "$PROD_KEYS" ]; then
+              echo "::error::No prod.keys: the zip has none and the PROD_KEYS secret is not set"; exit 1
+            fi
+            printf '%s\n' "$PROD_KEYS" > "$RUNNER_TEMP/game-work/prod.keys"
+            echo "prod.keys: from the PROD_KEYS secret"
+          fi
+
+      - name: Install the NDK r27c and check the tools
+        if: inputs.game_url != ''
+        run: |
+          python3 -m porter tools --download --only ndk --progress lines
+          python3 -m porter doctor || true
+
+      - name: Port the game (builds the APK)
+        if: inputs.game_url != ''
+        run: |
+          python3 -m porter port "$RUNNER_TEMP/game-work/game" \
+            -k "$RUNNER_TEMP/game-work/prod.keys" \
+            -o "$RUNNER_TEMP/apk-out" \
+            --progress lines
+
+      - name: Check the full APK
+        if: inputs.game_url != ''
+        run: |
+          apk=$(ls "$RUNNER_TEMP"/apk-out/*.apk | head -n 1)
+          echo "APK: $(basename "$apk") ($(du -h "$apk" | cut -f1))"
+          apksigner=$(ls "$ANDROID_HOME"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$apksigner" ]; then "$apksigner" verify --verbose "$apk"; fi
+
+      # ---------- upload ----------
       - uses: actions/upload-artifact@v4
+        if: inputs.game_url == ''
         with:
           name: SXSG-Native-setup-test-apk
           path: ${{ runner.temp }}/apk-out/SXSG-Native-setup-test.apk
           if-no-files-found: error
+          retention-days: 7
+
+      - uses: actions/upload-artifact@v4
+        if: inputs.game_url != ''
+        with:
+          name: SXSG-Native-full-apk
+          path: ${{ runner.temp }}/apk-out/*.apk
+          if-no-files-found: error
+          retention-days: 1
