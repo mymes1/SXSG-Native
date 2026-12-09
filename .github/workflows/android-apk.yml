@@ -6,6 +6,10 @@ name: Android APK
 
 on:
   workflow_dispatch:
+  push:   # a push to a branch that changes the Android build (GitHub runs a workflow from a feature branch on push, not by hand, until it is on main)
+    paths:
+      - 'nxnative/dm/android/**'
+      - '.github/workflows/android-apk.yml'
 
 permissions:
   contents: read
