@@ -1,8 +1,8 @@
 # Builds the Android APK on GitHub's runners (Actions -> Android APK -> Run workflow, on any branch).
 #
 # Without a game link: the setup-launcher TEST APK (the native host and the Java launcher, no game files). It cannot unpack or run the game.
-# With a game link (game_url): the FULL APK. The zip at the link holds the game folder (its NSP or XCI, and optionally its update and DLC),
-# and prod.keys either inside the zip or in the repository secret PROD_KEYS. The job runs porter (python -m porter port) on that folder, which
+# With a game link (game_url): the FULL APK. The zip at the link holds the game folder (its NSP or XCI, and optionally its update and DLC).
+# prod.keys comes from prod_keys_url if given, else from inside the zip, else from the repository secret PROD_KEYS. The job runs porter (python -m porter port) on that folder, which
 # builds the APK with the game's shaders and patches, as the local build does. Only the APK is uploaded, kept for 1 day.
 #
 # Note: the artifact contains copyrighted game material. Anyone who can download artifacts from this repository can download it, so keep the
@@ -14,6 +14,11 @@ on:
     inputs:
       game_url:
         description: 'Full APK: a direct https link, or a gofile.io/d/<id> share link, to a .zip holding the game folder. Empty: the setup-launcher test APK.'
+        required: false
+        default: ''
+        type: string
+      prod_keys_url:
+        description: 'Optional: a direct https link, or a gofile.io/d/<id> share link, to the prod.keys file. It wins over a prod.keys inside the zip.'
         required: false
         default: ''
         type: string
@@ -93,28 +98,30 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
-      - name: Download the game zip and find the game folder
+      - name: Download the game zip, the prod.keys link (if any) and find the game folder
         if: inputs.game_url != ''
         env:
           GAME_URL: ${{ inputs.game_url }}
+          KEYS_URL: ${{ inputs.prod_keys_url }}
         run: |
           echo "::add-mask::$GAME_URL"
-          python3 nxnative/dm/android/tools/fetch_game.py --url "$GAME_URL" --work "$RUNNER_TEMP/game-work"
+          [ -n "$KEYS_URL" ] && echo "::add-mask::$KEYS_URL"
+          python3 nxnative/dm/android/tools/fetch_game.py --url "$GAME_URL" --keys-url "$KEYS_URL" --work "$RUNNER_TEMP/game-work"
           if [ -f "$RUNNER_TEMP/game-work/prod.keys" ]; then
-            echo "prod.keys: from the zip"
+            echo "prod.keys is in place (from the link or the zip)"
           fi
 
-      - name: Use the prod.keys secret when the zip has none
+      - name: Use the PROD_KEYS secret when there is no prod.keys yet
         if: inputs.game_url != ''
         env:
           PROD_KEYS: ${{ secrets.PROD_KEYS }}
         run: |
           if [ ! -f "$RUNNER_TEMP/game-work/prod.keys" ]; then
             if [ -z "$PROD_KEYS" ]; then
-              echo "::error::No prod.keys: the zip has none and the PROD_KEYS secret is not set"; exit 1
+              echo "::error::No prod.keys: give prod_keys_url, put one in the zip, or set the PROD_KEYS secret"; exit 1
             fi
             printf '%s\n' "$PROD_KEYS" > "$RUNNER_TEMP/game-work/prod.keys"
-            echo "prod.keys: from the PROD_KEYS secret"
+            echo "prod.keys is from the PROD_KEYS secret"
           fi
 
       - name: Install the NDK r27c and check the tools

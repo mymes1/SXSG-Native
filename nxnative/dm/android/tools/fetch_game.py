@@ -7,7 +7,7 @@ direct https link to the zip or a gofile.io share link (https://gofile.io/d/<id>
     <work>/download.zip   the zip as downloaded (deleted after extraction)
     <work>/zip/           the zip's contents
     <work>/game/          the folder that holds the NSP / XCI (moved here: a stable path for porter)
-    <work>/prod.keys      the prod.keys found in the zip, when there is one
+    <work>/prod.keys      the prod.keys: the one at --keys-url when given, else the one in the zip
 
 The URL is never printed. Zip entries that would land outside the folder are refused.
 """
@@ -23,6 +23,9 @@ import zipfile
 from pathlib import Path
 
 GAME_EXTENSIONS = ('.nsp', '.xci', '.nsz', '.xcz')
+KEYS_MAX_BYTES = 1 << 20
+# a prod.keys line: "name = hex" (the 0x prefix is optional); a real file has dozens of them
+KEY_LINE = re.compile(r'^\s*[A-Za-z0-9_]+\s*=\s*(0x)?[0-9A-Fa-f]+\s*$')
 USER_AGENT = 'Mozilla/5.0 (X11; Linux x86_64) sxsg-ci-fetch'
 GOFILE_SHARE = re.compile(r'^https://gofile\.io/d/([A-Za-z0-9]+)/?$')
 
@@ -84,6 +87,44 @@ def gofile_files(share_id):
     return files
 
 
+def looks_like_prod_keys(data):
+    """True when data reads as a prod.keys file: at least a handful of "name = hex" lines. Its contents are never printed."""
+    try:
+        text = data.decode('utf-8')
+    except UnicodeDecodeError:
+        return False
+    lines = [ln for ln in text.splitlines() if ln.strip() and not ln.lstrip().startswith('#')]
+    return sum(1 for ln in lines if KEY_LINE.match(ln)) >= 8
+
+
+def fetch_keys(url, dest):
+    """Download prod.keys from a direct link or a gofile share (the share's prod.keys, or its only file), check it, write it to dest."""
+    g = GOFILE_SHARE.match(url)
+    if g:
+        files = gofile_files(g.group(1))
+        named = [f for f in files if Path(f[0]).name.lower() == 'prod.keys']
+        if len(named) == 1:
+            name, link, token = named[0]
+        elif not named and len(files) == 1:
+            name, link, token = files[0]
+        else:
+            raise FetchError('gofile: the share needs exactly one prod.keys file (or a single file)')
+        cookie = f'accountToken={token}'
+    else:
+        name, link, cookie = Path(urllib.parse.urlparse(url).path).name or 'prod.keys', url, None
+    tmp = dest.with_suffix('.download')
+    print(f'downloading the keys file {Path(name).name}')
+    download(link, tmp, cookie=cookie)
+    if tmp.stat().st_size > KEYS_MAX_BYTES:
+        tmp.unlink()
+        raise FetchError('the keys file is larger than 1 MB: it is not a prod.keys')
+    if not looks_like_prod_keys(tmp.read_bytes()):
+        tmp.unlink()
+        raise FetchError('the file is not a prod.keys (no "name = hex" key lines)')
+    tmp.replace(dest)
+    print('prod.keys fetched from the link')
+
+
 def fetch_zip(url, work):
     """Download the zip (or the gofile share's single zip, or its zip parts) into work; returns the zip paths."""
     work.mkdir(parents=True, exist_ok=True)
@@ -137,14 +178,20 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description='Download the game zip, extract it and find the game folder and prod.keys.')
     ap.add_argument('--url', required=True, help='a direct https link to the zip, or a gofile.io/d/<id> share link')
     ap.add_argument('--work', type=Path, required=True)
+    ap.add_argument('--keys-url', default='', help='optional: a direct https link or gofile share to a prod.keys file (it wins over the one in the zip)')
     a = ap.parse_args(argv)
     if not a.url.startswith('https://'):
         raise SystemExit('the link must start with https://')
-    work = a.work
+    if a.keys_url and not a.keys_url.startswith('https://'):
+        raise SystemExit('the keys link must start with https://')
+    return run(a.url, a.work, a.keys_url)
+
+
+def run(url, work, keys_url=''):
     if work.exists():
         shutil.rmtree(work)
     try:
-        zips = fetch_zip(a.url, work)
+        zips = fetch_zip(url, work)
         zip_root = work / 'zip'
         extract(zips, zip_root)
         game = find_game_folder(zip_root)
@@ -152,9 +199,14 @@ def main(argv=None):
         if keys:
             shutil.copyfile(keys[0], work / 'prod.keys')
             print('prod.keys found in the zip')
+        for k in keys:   # the keys are kept beside the game folder, not in it: porter gets them with -k
+            if game in k.parents:
+                k.unlink()
         shutil.move(str(game), str(work / 'game'))
+        if keys_url:
+            fetch_keys(keys_url, work / 'prod.keys')
         print(f"game folder: {len(list((work / 'game').iterdir()))} entries")
-    except (FetchError, OSError, urllib.error.URLError, zipfile.BadZipFile, KeyError) as e:
+    except (FetchError, OSError, urllib.error.URLError, zipfile.BadZipFile, KeyError, ValueError) as e:
         print(f'[RED] {e}', file=sys.stderr)
         return 1
     return 0

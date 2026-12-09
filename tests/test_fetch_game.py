@@ -74,5 +74,54 @@ class FetchGameTest(unittest.TestCase):
             self.assertIsNotNone(F.GOFILE_SHARE.match("https://gofile.io/d/AbC123"))
 
 
+    KEYS = "".join(f"key_{i} = {i:032x}\n" for i in range(12)).encode()
+
+    def _serve(self, td, files):
+        serve = Path(td) / "serve"
+        serve.mkdir(exist_ok=True)
+        for name, data in files.items():
+            (serve / name).write_bytes(data)
+        handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(serve))
+        handler.log_message = lambda *a, **k: None
+        httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        return f"http://127.0.0.1:{httpd.server_address[1]}"
+
+    def test_recognises_prod_keys(self) -> None:
+        self.assertTrue(F.looks_like_prod_keys(self.KEYS))
+        self.assertTrue(F.looks_like_prod_keys(b"# comment\n" + self.KEYS))
+        self.assertFalse(F.looks_like_prod_keys(b"hello world\n"))
+        self.assertFalse(F.looks_like_prod_keys(b"\xff\xfe\x00binary"))
+
+    def test_fetch_keys_direct_link_and_rejects_other_files(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = self._serve(td, {"prod.keys": self.KEYS, "notkeys.txt": b"just text\n"})
+            dest = Path(td) / "out" / "prod.keys"
+            dest.parent.mkdir()
+            F.fetch_keys(base + "/prod.keys", dest)
+            self.assertEqual(dest.read_bytes(), self.KEYS)
+            with self.assertRaisesRegex(F.FetchError, "not a prod.keys"):
+                F.fetch_keys(base + "/notkeys.txt", Path(td) / "out" / "x.keys")
+            self.assertFalse((Path(td) / "out" / "x.keys").exists())
+
+    def test_main_keys_link_wins_over_zip_keys(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = self._serve(td, {"game.zip": b"", "link.keys": self.KEYS})
+            serve = Path(td) / "serve"
+            make_zip(serve / "game.zip", {"Dump/game.nsp": "n", "Dump/prod.keys": "zip-keys"})
+            work = Path(td) / "work"
+            rc = F.run(base + "/game.zip", work, base + "/link.keys")
+            self.assertEqual(rc, 0)
+            self.assertEqual((work / "prod.keys").read_bytes(), self.KEYS)
+            self.assertEqual(sorted(p.name for p in (work / "game").iterdir()), ["game.nsp"])
+
+    def test_main_rejects_plain_http_keys_link(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(SystemExit):
+                F.main(["--url", "https://example.invalid/g.zip", "--work", td + "/w", "--keys-url", "http://example.invalid/k"])
+
+
 if __name__ == "__main__":
     unittest.main()
