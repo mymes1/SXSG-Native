@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Fetch the player's game zip for the full APK build (.github/workflows/android-apk.yml).
 
-The zip holds a folder with the game (an NSP or XCI, and optionally its update and DLC), and may hold prod.keys. The source is either a
+The archive (a .zip or a .rar, found by its contents) holds a folder with the game (an NSP or XCI, and optionally its update and DLC), and may hold prod.keys. The source is either a
 direct https link to the zip or a gofile.io share link (https://gofile.io/d/<id>). Everything is written under --work:
 
-    <work>/download.zip   the zip as downloaded (deleted after extraction)
-    <work>/zip/           the zip's contents
+    <work>/download-*.zip the archive(s) as downloaded (deleted after extraction)
+    <work>/zip/           the archive's contents
     <work>/game/          the folder that holds the NSP / XCI (moved here: a stable path for porter)
     <work>/prod.keys      the prod.keys: the one at --keys-url when given, else the one in the zip
 
@@ -15,6 +15,7 @@ import argparse
 import json
 import re
 import shutil
+import subprocess
 import sys
 import urllib.error
 import urllib.parse
@@ -22,7 +23,13 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
+# RAR is read with 7-Zip (7zz from the 7zip package, which reads RAR5; 7z / 7za also work). The CI job installs it.
+SEVEN_ZIP_NAMES = ('7zz', '7z', '7za')
+ZIP_MAGIC = b'PK\x03\x04'
+RAR_MAGIC = b'Rar!\x1a\x07'   # RAR 4 and RAR 5 both start with it
+
 GAME_EXTENSIONS = ('.nsp', '.xci', '.nsz', '.xcz')
+ARCHIVE_EXTENSIONS = ('.zip', '.rar')
 KEYS_MAX_BYTES = 1 << 20
 # a prod.keys line: "name = hex" (the 0x prefix is optional); a real file has dozens of them
 KEY_LINE = re.compile(r'^\s*[A-Za-z0-9_]+\s*=\s*(0x)?[0-9A-Fa-f]+\s*$')
@@ -87,6 +94,25 @@ def gofile_files(share_id):
     return files
 
 
+def archive_kind(path):
+    """'zip', 'rar' or None, from the file's first bytes (its name is not trusted)."""
+    with open(path, 'rb') as f:
+        head = f.read(8)
+    if head.startswith(ZIP_MAGIC):
+        return 'zip'
+    if head.startswith(RAR_MAGIC):
+        return 'rar'
+    return None
+
+
+def seven_zip():
+    for name in SEVEN_ZIP_NAMES:
+        found = shutil.which(name)
+        if found:
+            return found
+    return None
+
+
 def looks_like_prod_keys(data):
     """True when data reads as a prod.keys file: at least a handful of "name = hex" lines. Its contents are never printed."""
     try:
@@ -131,36 +157,51 @@ def fetch_zip(url, work):
     g = GOFILE_SHARE.match(url)
     if g:
         files = gofile_files(g.group(1))
-        zips = [(name, link, token) for name, link, token in files if name.lower().endswith('.zip')]
-        if not zips:
-            raise FetchError('gofile: the share holds no .zip file')
+        archives = [(name, link, token) for name, link, token in files if name.lower().endswith(ARCHIVE_EXTENSIONS)]
+        if not archives:
+            raise FetchError('gofile: the share holds no .zip or .rar file')
         out = []
-        for i, (name, link, token) in enumerate(zips):
-            dest = work / f'download-{i}.zip'
+        for i, (name, link, token) in enumerate(archives):
+            dest = work / f'download-{i}{Path(name).suffix.lower()}'
             print(f'downloading {Path(name).name} from gofile')
             download(link, dest, cookie=f'accountToken={token}')
             out.append(dest)
         return out
     name = Path(urllib.parse.urlparse(url).path).name or 'game.zip'
-    dest = work / 'download.zip'
+    dest = work / ('download' + (Path(name).suffix.lower() if name.lower().endswith(ARCHIVE_EXTENSIONS) else '.zip'))
     print(f'downloading {name}')
     download(url, dest)
     return [dest]
 
 
-def extract(zips, dest):
+def extract(archives, dest):
+    """Extract every archive (zip or rar) into dest, then check that nothing ended up outside it."""
     dest.mkdir(parents=True, exist_ok=True)
     root = dest.resolve()
-    for z in zips:
-        if not zipfile.is_zipfile(z):
-            raise FetchError(f'{z.name} is not a zip file')
-        with zipfile.ZipFile(z) as archive:
-            for info in archive.infolist():
-                target = (dest / info.filename).resolve()
-                if target != root and root not in target.parents:
-                    raise FetchError(f'refusing a zip entry outside the folder: {info.filename!r}')
-            archive.extractall(dest)
-        z.unlink()
+    for a in archives:
+        kind = archive_kind(a)
+        if kind == 'zip':
+            with zipfile.ZipFile(a) as archive:
+                for info in archive.infolist():
+                    target = (dest / info.filename).resolve()
+                    if target != root and root not in target.parents:
+                        raise FetchError(f'refusing a zip entry outside the folder: {info.filename!r}')
+                archive.extractall(dest)
+        elif kind == 'rar':
+            tool = seven_zip()
+            if not tool:
+                raise FetchError('a .rar needs 7-Zip (7zz, 7z or 7za) to be extracted; the CI job installs the 7zip package')
+            # -y: yes to all; -snld: no symlinks are made; -aoa: overwrite; the archive is read, never run
+            r = subprocess.run([tool, 'x', '-y', '-snld', '-aoa', f'-o{dest}', '--', str(a)],
+                               capture_output=True, text=True, errors='replace')
+            if r.returncode != 0:
+                raise FetchError(f'7-Zip could not extract the .rar (exit {r.returncode}): {r.stderr.strip()[-300:]}')
+        else:
+            raise FetchError(f'{a.name} is neither a zip nor a rar file')
+        a.unlink()
+    for p in root.rglob('*'):   # a rar may hold links or paths that leave the folder: refuse them
+        if p.is_symlink() or (root not in p.resolve().parents and p.resolve() != root):
+            raise FetchError(f'refusing an entry outside the folder: {p.relative_to(root)}')
 
 
 def find_game_folder(zip_root):
@@ -206,7 +247,7 @@ def run(url, work, keys_url=''):
         if keys_url:
             fetch_keys(keys_url, work / 'prod.keys')
         print(f"game folder: {len(list((work / 'game').iterdir()))} entries")
-    except (FetchError, OSError, urllib.error.URLError, zipfile.BadZipFile, KeyError, ValueError) as e:
+    except (FetchError, OSError, urllib.error.URLError, zipfile.BadZipFile, KeyError, ValueError, subprocess.SubprocessError) as e:
         print(f'[RED] {e}', file=sys.stderr)
         return 1
     return 0

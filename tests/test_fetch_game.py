@@ -123,5 +123,89 @@ class FetchGameTest(unittest.TestCase):
                 F.main(["--url", "https://example.invalid/g.zip", "--work", td + "/w", "--keys-url", "http://example.invalid/k"])
 
 
+    def test_detects_archive_kind_by_contents(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            z = make_zip(Path(td) / "named.rar", {"a.nsp": "x"})   # a zip called .rar is still a zip
+            self.assertEqual(F.archive_kind(z), "zip")
+            r = Path(td) / "game.zip"
+            r.write_bytes(F.RAR_MAGIC + b"\x00" * 16)            # a rar called .zip is still a rar
+            self.assertEqual(F.archive_kind(r), "rar")
+            junk = Path(td) / "junk.bin"
+            junk.write_bytes(b"hello")
+            self.assertIsNone(F.archive_kind(junk))
+
+    def _fake_7zz(self, td, exit_code=0):
+        """A stand-in for 7zz: `x -y ... -oDIR -- ARCHIVE` unzips the archive's body (the test rar is a zip after its magic)."""
+        bindir = Path(td) / "bin"
+        bindir.mkdir(exist_ok=True)
+        script = bindir / "7zz"
+        script.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys, zipfile, io\n"
+            "args = sys.argv[1:]\n"
+            "out = [a[2:] for a in args if a.startswith('-o')][0]\n"
+            "src = args[-1]\n"
+            f"if {exit_code}: print('boom', file=sys.stderr); sys.exit({exit_code})\n"
+            "data = open(src, 'rb').read()[6:]\n"
+            "zipfile.ZipFile(io.BytesIO(data)).extractall(out)\n"
+        )
+        script.chmod(0o755)
+        return bindir
+
+    def test_extracts_rar_with_seven_zip(self) -> None:
+        import os
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as td:
+            bindir = self._fake_7zz(td)
+            body = Path(td) / "body.zip"
+            make_zip(body, {"Dump/game.nsp": "n", "Dump/prod.keys": "k"})
+            rar = Path(td) / "download-0.rar"
+            rar.write_bytes(F.RAR_MAGIC + body.read_bytes())
+            out = Path(td) / "zip"
+            with mock.patch.dict(os.environ, {"PATH": f"{bindir}{os.pathsep}{os.environ.get('PATH', '')}"}):
+                F.extract([rar], out)
+            self.assertEqual(F.find_game_folder(out), out / "Dump")
+            self.assertFalse(rar.exists())
+
+    def test_rar_needs_seven_zip_and_reports_failures(self) -> None:
+        import os
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as td:
+            rar = Path(td) / "x.rar"
+            rar.write_bytes(F.RAR_MAGIC + b"\x00" * 16)
+            with mock.patch.dict(os.environ, {"PATH": td + "/nothing-here"}):
+                with self.assertRaisesRegex(F.FetchError, "needs 7-Zip"):
+                    F.extract([rar], Path(td) / "o1")
+            bindir = self._fake_7zz(td, exit_code=2)
+            with mock.patch.dict(os.environ, {"PATH": f"{bindir}{os.pathsep}{os.environ.get('PATH', '')}"}):
+                with self.assertRaisesRegex(F.FetchError, "exit 2"):
+                    F.extract([rar], Path(td) / "o2")
+
+    def test_main_direct_rar_link(self) -> None:
+        import os
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as td:
+            bindir = self._fake_7zz(td)
+            body = Path(td) / "body.zip"
+            make_zip(body, {"Game/game.xci": "x"})
+            serve = Path(td) / "serve"
+            serve.mkdir()
+            (serve / "game.rar").write_bytes(F.RAR_MAGIC + body.read_bytes())
+            base = self._serve_dir(serve)
+            work = Path(td) / "work"
+            with mock.patch.dict(os.environ, {"PATH": f"{bindir}{os.pathsep}{os.environ.get('PATH', '')}"}):
+                self.assertEqual(F.run(base + "/game.rar", work), 0)
+            self.assertEqual([p.name for p in (work / "game").iterdir()], ["game.xci"])
+
+    def _serve_dir(self, serve):
+        handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(serve))
+        handler.log_message = lambda *a, **k: None
+        httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        return f"http://127.0.0.1:{httpd.server_address[1]}"
+
+
 if __name__ == "__main__":
     unittest.main()

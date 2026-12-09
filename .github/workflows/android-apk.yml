@@ -1,7 +1,7 @@
 # Builds the Android APK on GitHub's runners (Actions -> Android APK -> Run workflow, on any branch).
 #
 # Without a game link: the setup-launcher TEST APK (the native host and the Java launcher, no game files). It cannot unpack or run the game.
-# With a game link (game_url): the FULL APK. The zip at the link holds the game folder (its NSP or XCI, and optionally its update and DLC).
+# With a game link (game_url): the FULL APK. The .zip or .rar at the link holds the game folder (its NSP or XCI, and optionally its update and DLC).
 # prod.keys comes from prod_keys_url if given, else from inside the zip, else from the repository secret PROD_KEYS. The job runs porter (python -m porter port) on that folder, which
 # builds the APK with the game's shaders and patches, as the local build does. Only the APK is uploaded, kept for 1 day.
 #
@@ -13,7 +13,7 @@ on:
   workflow_dispatch:
     inputs:
       game_url:
-        description: 'Full APK: a direct https link, or a gofile.io/d/<id> share link, to a .zip holding the game folder. Empty: the setup-launcher test APK.'
+        description: 'Full APK: a direct https link, or a gofile.io/d/<id> share link, to a .zip or .rar holding the game folder. Empty: the setup-launcher test APK.'
         required: false
         default: ''
         type: string
@@ -98,7 +98,14 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
-      - name: Download the game zip, the prod.keys link (if any) and find the game folder
+      - name: Install 7-Zip (reads .rar archives)
+        if: inputs.game_url != ''
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y 7zip
+          command -v 7zz
+
+      - name: Download the game archive, the prod.keys link (if any) and find the game folder
         if: inputs.game_url != ''
         env:
           GAME_URL: ${{ inputs.game_url }}
